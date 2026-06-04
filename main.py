@@ -1597,6 +1597,39 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
             return None
         return parsed
 
+    def _extract_first_json_object(text: str) -> Optional[str]:
+        """Extract the first balanced JSON object while respecting strings."""
+        if not isinstance(text, str):
+            return None
+        start = text.find("{")
+        if start == -1:
+            return None
+
+        depth = 0
+        in_string = False
+        escape = False
+        for pos in range(start, len(text)):
+            ch = text[pos]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:pos + 1]
+
+        return None
+
     def _extract_cdata_text(raw: str) -> str:
         if raw is None:
             return ""
@@ -1627,6 +1660,30 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
         for key, value in legacy_matches:
             args[key] = _coerce_value(_extract_cdata_text(value).strip())
 
+        # Tolerate truncated forms like <parameter=command>... with no closing
+        # </parameter>. Stop before the next XML/function marker or explanatory
+        # markdown prose commonly emitted after malformed tool calls.
+        open_legacy_matches = re.finditer(
+            r"<(?:parameter|arg|argument)\s*=\s*([A-Za-z_][\w.-]*)\s*>([\s\S]*)",
+            block,
+            flags=re.IGNORECASE,
+        )
+        for match in open_legacy_matches:
+            key = match.group(1)
+            if key in args:
+                continue
+            value = match.group(2)
+            stop_match = re.search(
+                r"(?=^\s*</function_call>|^\s*</function_calls>|^\s*<function_call>|^\s*<tool\b|^\s*<args_json\b|^\s*```|^\s*(?:Two issues|Issues?|Problem|Error|Note|Analysis)\b)",
+                value,
+                flags=re.IGNORECASE | re.MULTILINE,
+            )
+            if stop_match:
+                value = value[:stop_match.start()]
+            value = _extract_cdata_text(value).strip()
+            if value:
+                args[key] = _coerce_value(value)
+
         # Also tolerate valid XML variants if they appear in regex fallback.
         attr_matches = re.findall(
             r"<(?:parameter|arg|argument)\s+(?:name|key)\s*=\s*['\"]([^'\"]+)['\"]\s*>([\s\S]*?)</(?:parameter|arg|argument)>",
@@ -1643,6 +1700,16 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
         tool_match = re.search(r"<tool>(.*?)</tool>", block, flags=re.DOTALL)
         if tool_match:
             return tool_match.group(1).strip()
+
+        # Tolerate truncated/wrong close forms like <tool>Bash> or
+        # <tool>Bash</function_call>.
+        open_tool_match = re.search(
+            r"<tool>\s*([A-Za-z_][\w.-]*)\s*(?:>|(?=</function_call>|</function_calls>|\s*<))",
+            block,
+            flags=re.IGNORECASE,
+        )
+        if open_tool_match:
+            return open_tool_match.group(1).strip()
 
         # Some models emit invalid XML like <tool=Agent> instead of <tool>Agent</tool>.
         legacy_tool_match = re.search(r"<tool\s*=\s*([A-Za-z_][\w.-]*)(?:\s*/?>|</tool>)", block, flags=re.IGNORECASE)
@@ -1673,21 +1740,16 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
             if cdata_end != -1:
                 return tail[:cdata_end + 3]
             cdata_body = tail[len("<![CDATA["):].strip()
-            try:
-                parsed, end = json.JSONDecoder().raw_decode(cdata_body)
-                if isinstance(parsed, dict):
-                    return cdata_body[:end]
-            except Exception:
-                return cdata_body
+            json_object = _extract_first_json_object(cdata_body)
+            if json_object:
+                return json_object
+            return cdata_body
 
         # If the model used a wrong closing tag like </function_json>, keep only
         # the first complete JSON object and ignore the malformed XML tail.
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(tail)
-            if isinstance(parsed, dict):
-                return tail[:end]
-        except Exception:
-            pass
+        json_object = _extract_first_json_object(tail)
+        if json_object:
+            return json_object
 
         wrong_close_match = re.search(r"([\s\S]*?)</(?:function_json|args|argument_json|json)>", tail)
         if wrong_close_match:
@@ -1743,8 +1805,9 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
     call_blocks = re.findall(r"<function_call>([\s\S]*?)</function_call>", calls_content)
     if not call_blocks and "<function_call>" in calls_content:
         call_blocks = re.findall(
-            r"<function_call>([\s\S]*?)(?=<function_call>|</function_calls>|$)",
+            r"<function_call>([\s\S]*?)(?=^\s*<function_call>|^\s*</function_calls>|\Z)",
             calls_content,
+            flags=re.MULTILINE,
         )
     logger.debug(f"🔧 Found {len(call_blocks)} function_call blocks")
 
@@ -2763,6 +2826,15 @@ async def stream_proxy_with_fc_transform(
                                                 len(detector.content_buffer),
                                                 detector.content_buffer[:200],
                                             )
+                                        if detector.content_buffer:
+                                            content_chunk = {
+                                                "id": _ensure_stream_id(),
+                                                "object": "chat.completion.chunk",
+                                                "created": int(time.time()),
+                                                "model": model,
+                                                "choices": [{"index": 0, "delta": {"content": detector.content_buffer}}]
+                                            }
+                                            yield f"data: {json.dumps(content_chunk)}\n\n".encode('utf-8')
                                         stop_chunk = {
                                             "id": _ensure_stream_id(),
                                             "object": "chat.completion.chunk",
