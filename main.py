@@ -17,6 +17,7 @@ import random
 import logging
 import tiktoken
 import xml.etree.ElementTree as ET
+from urllib.parse import quote_plus
 from typing import List, Dict, Any, Optional, Literal, Union
 
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
@@ -458,6 +459,150 @@ def validate_parsed_tools(parsed_tools: List[Dict[str, Any]], tools: List["Tool"
     return None
 
 
+def repair_common_tool_args(
+    parsed_tools: Optional[List[Dict[str, Any]]],
+    tools: Optional[List["Tool"]] = None,
+) -> List[str]:
+    """Repair narrow, common tool-call mistakes before strict schema validation."""
+    repairs: List[str] = []
+    allowed_names = {
+        t.function.name
+        for t in (tools or [])
+        if t and t.function and isinstance(t.function.name, str) and t.function.name
+    }
+    normalized_allowed = {name.replace("-", "_").lower(): name for name in allowed_names}
+    tool_aliases: Dict[str, str] = {
+        "bash": "Bash",
+        "shell": "Bash",
+        "terminal": "Bash",
+        "command": "Bash",
+        "powershell": "Bash",
+        "pwsh": "Bash",
+        "exec": "Bash",
+        "run_command": "Bash",
+        "shell_command": "Bash",
+        "readfile": "Read",
+        "read_file": "Read",
+        "file_read": "Read",
+        "cat": "Read",
+        "grep": "Grep",
+        "ripgrep": "Grep",
+        "search": "Grep",
+        "search_files": "Grep",
+        "toolsearch": "WebFetch",
+        "tool_search": "WebFetch",
+        "websearch": "WebFetch",
+        "web_search": "WebFetch",
+        "glob": "Glob",
+        "ls": "LS",
+        "list": "LS",
+        "list_files": "LS",
+    }
+
+    def _first_allowed(candidates: List[str]) -> Optional[str]:
+        for candidate in candidates:
+            if candidate in allowed_names:
+                return candidate
+            normalized = normalized_allowed.get(candidate.replace("-", "_").lower())
+            if normalized:
+                return normalized
+        return None
+
+    def _tool_description(tool_name: str) -> str:
+        for tool in tools or []:
+            if tool and tool.function and tool.function.name == tool_name:
+                return (tool.function.description or "").lower()
+        return ""
+
+    shell_target = _first_allowed([
+        "Bash", "bash", "Shell", "shell", "Command", "command",
+        "shell_command", "run_shell_command", "terminal",
+    ])
+    read_target = _first_allowed(["Read", "read", "read_file", "FileRead", "GetContent"])
+    grep_target = _first_allowed(["Grep", "grep", "Search", "search", "rg"])
+    web_target = _first_allowed(["WebFetch", "web_fetch", "WebSearch", "web_search"])
+
+    if not shell_target:
+        for tool_name in allowed_names:
+            desc = _tool_description(tool_name)
+            normalized = tool_name.replace("-", "_").lower()
+            if (
+                normalized in {"bash", "shell", "command", "shell_command"}
+                or ("command" in desc and any(term in desc for term in ("shell", "bash", "powershell", "terminal")))
+            ):
+                shell_target = tool_name
+                break
+
+    alias_targets = {
+        "Bash": shell_target,
+        "Read": read_target,
+        "Grep": grep_target,
+        "WebFetch": web_target,
+        "Glob": _first_allowed(["Glob", "glob"]),
+        "LS": _first_allowed(["LS", "ls", "list_files"]),
+    }
+
+    for idx, call in enumerate(parsed_tools or []):
+        if not isinstance(call, dict):
+            continue
+        name = call.get("name")
+        args = call.get("args")
+        if not isinstance(args, dict):
+            continue
+
+        if isinstance(name, str):
+            canonical_alias = tool_aliases.get(name.replace("-", "_").lower())
+            normalized_name = name.replace("-", "_").lower()
+            is_search_alias = (
+                normalized_name in {"websearch", "web_search", "toolsearch", "tool_search"}
+                or canonical_alias == "WebFetch"
+            )
+            if is_search_alias and web_target and name not in allowed_names:
+                query_value = (
+                    args.get("query")
+                    or args.get("q")
+                    or args.get("keywords")
+                    or args.get("queries")
+                    or args.get("search")
+                )
+                if isinstance(query_value, list):
+                    query = " ".join(str(item) for item in query_value if str(item).strip()).strip()
+                else:
+                    query = str(query_value).strip() if query_value is not None else ""
+
+                if query:
+                    url = f"https://www.google.com/search?q={quote_plus(query)}"
+                    max_results = args.get("max_results") or args.get("num_results") or args.get("limit")
+                    if isinstance(max_results, int) and max_results > 0:
+                        url += f"&num={max_results}"
+                    call["name"] = web_target
+                    call["args"] = {"url": url}
+                    name = web_target
+                    args = call["args"]
+                    repairs.append(f"Tool call #{idx + 1}: converted search query to '{web_target}' Google search URL")
+                    continue
+
+            alias_target = alias_targets.get(canonical_alias or "", canonical_alias)
+            if alias_target and alias_target in allowed_names and name not in allowed_names:
+                call["name"] = alias_target
+                name = alias_target
+                repairs.append(f"Tool call #{idx + 1}: renamed unknown tool alias to '{alias_target}'")
+
+        if name == alias_targets.get("Glob") and "pattern" not in args:
+            pattern = None
+            for alt_key in ("glob", "include", "query", "file_pattern", "filePattern"):
+                alt_value = args.get(alt_key)
+                if isinstance(alt_value, str) and alt_value.strip():
+                    pattern = alt_value.strip()
+                    break
+            if pattern is None:
+                pattern = "**/*"
+            args["pattern"] = pattern
+            repairs.append(f"Tool call #{idx + 1} 'Glob': filled missing pattern with {pattern!r}")
+
+    return repairs
+
+
 def _prompt_schema_type_name(schema: Any) -> str:
     """Return a compact type label for prompt display."""
     if not isinstance(schema, dict):
@@ -631,6 +776,9 @@ async def attempt_fc_parse_with_retry(
         parsed = parse_function_calls_xml(current_content, trigger_signal)
         if not parsed:
             return None, None
+        repairs = repair_common_tool_args(parsed, tools)
+        for repair in repairs:
+            logger.info(f"🔧 Repaired function call arguments: {repair}")
         validation_error = validate_parsed_tools(parsed, tools)
         if validation_error:
             return None, validation_error
@@ -737,7 +885,7 @@ def _diagnose_fc_parse_error(content: str, trigger_signal: str) -> str:
     if "<function_call>" not in cleaned:
         errors.append("No <function_call> blocks found inside <function_calls>")
     elif "</function_call>" not in cleaned:
-        errors.append("Missing closing </function_call> tag")
+        errors.append("Missing closing </function_call> tag; parser will attempt truncated-call recovery")
     
     fc_match = re.search(r"<function_calls>([\s\S]*?)</function_calls>", cleaned)
     if fc_match:
@@ -746,14 +894,28 @@ def _diagnose_fc_parse_error(content: str, trigger_signal: str) -> str:
         if "<tool>" not in fc_content:
             errors.append("Missing <tool> tag inside function_call")
         
-        if "<args_json>" not in fc_content and "<args>" not in fc_content:
-            errors.append("Missing <args_json> or <args> tag inside function_call")
+        if (
+            "<args_json>" not in fc_content
+            and "<args>" not in fc_content
+            and "<parameter=" not in fc_content
+            and "<parameter " not in fc_content
+            and "<arg=" not in fc_content
+            and "<arg " not in fc_content
+            and "<argument=" not in fc_content
+            and "<argument " not in fc_content
+        ):
+            errors.append("Missing <args_json>, <args>, or legacy <parameter=...>/<arg=...> tag inside function_call")
         
         args_json_match = re.search(r"<args_json>([\s\S]*?)</args_json>", fc_content)
         if args_json_match:
             args_content = args_json_match.group(1).strip()
             cdata_match = re.search(r"<!\[CDATA\[([\s\S]*?)\]\]>", args_content)
-            json_to_parse = cdata_match.group(1) if cdata_match else args_content
+            if cdata_match:
+                json_to_parse = cdata_match.group(1)
+            elif args_content.startswith("<![CDATA["):
+                json_to_parse = args_content[len("<![CDATA["):].strip()
+            else:
+                json_to_parse = args_content
             
             try:
                 parsed = json.loads(json_to_parse)
@@ -846,6 +1008,36 @@ def _merge_truncated_and_continuation(truncated: str, continuation: str) -> str:
     return truncated.rstrip("\n") + continuation.lstrip("\n")
 
 
+def _tool_result_looks_failed(tool_name: str, result_content: str) -> bool:
+    if not isinstance(tool_name, str) or tool_name.lower() not in {"bash", "shell", "command"}:
+        return False
+    if not isinstance(result_content, str):
+        return False
+
+    lowered = result_content.lower()
+    failure_markers = [
+        "exit code:",
+        "exit_code",
+        "non-zero",
+        "command failed",
+        "permission denied",
+        "no such file",
+        "not found",
+        "cannot find",
+        "does not exist",
+        "is not recognized",
+        "syntax error",
+        "timed out",
+        "timeout",
+        "traceback",
+        "error:",
+        "exception",
+    ]
+    success_markers = ["exit code: 0", "exit_code: 0", '"exit_code": 0']
+
+    return any(marker in lowered for marker in failure_markers) and not any(marker in lowered for marker in success_markers)
+
+
 def format_tool_result_for_ai(tool_name: str, tool_arguments: str, result_content: str) -> str:
     """
     Format tool call results for AI understanding with complete context.
@@ -858,13 +1050,23 @@ def format_tool_result_for_ai(tool_name: str, tool_arguments: str, result_conten
     Returns:
         Formatted text for upstream model
     """
+    retry_hint = ""
+    if _tool_result_looks_failed(tool_name, result_content):
+        retry_hint = """
+
+Command retry policy:
+- The command appears to have failed.
+- Before stopping or reporting failure, retry at most once with a corrected command.
+- Do not repeat the exact same command. Adjust the path, quoting, shell syntax, working directory, or fallback command based on the error.
+- If a corrected retry has already been attempted for this same operation, do not retry again; explain the remaining failure clearly."""
+
     formatted_text = f"""Tool execution result:
 - Tool name: {tool_name}
 - Tool arguments: {tool_arguments}
 - Execution result:
 <tool_result>
 {result_content}
-</tool_result>"""
+</tool_result>{retry_hint}"""
     
     logger.debug(f"🔧 Formatted tool result for {tool_name}")
     return formatted_text
@@ -939,6 +1141,7 @@ You have access to the following available tools to help solve problems:
 3. The conversation context may already contain tool execution results from previous function calls. Review the conversation history carefully to avoid unnecessary duplicate tool calls.
 4. When tool execution results are present in the context, they will be formatted with XML tags like <tool_result>...</tool_result> for easy identification.
 5. This is the ONLY format you can use for tool calls, and any deviation will result in failure.
+6. If a user asks for a git commit message in shorthand or another language (for example: "git 我一个 msg", "帮我写个 commit msg", "commit message"), inspect the repository with the available shell/read/search tools before answering. At minimum, check git status and the relevant diff, then return a concise commit message. Do not invent unavailable tools to do this.
 
 When you need to use tools, you **MUST** strictly follow this format. Do NOT include any extra text, explanations, or dialogue on the first and second lines of the tool call syntax:
 
@@ -956,8 +1159,14 @@ STRICT ARGUMENT KEY RULES:
 - You MUST use parameter keys EXACTLY as defined (case- and punctuation-sensitive). Do NOT rename, add, or remove characters.
 - If a key starts with a hyphen (e.g., "-i", "-C"), you MUST keep the leading hyphen in the JSON key. Never convert "-i" to "i" or "-C" to "C".
 - The <tool> tag must contain the exact name of a tool from the list. Any other tool name is invalid.
+- Never write the tool name as <tool=NAME>. The only valid form is <tool>NAME</tool>.
+- Never invent generic tool names such as Bash, ToolSearch, Skill, or Tool when those exact names are not listed above. Pick the closest listed tool by its name and description, such as the listed shell/terminal command tool for git commands.
+- Prefer WebFetch over WebSearch for web search. When WebFetch is listed and web search is needed, call WebFetch with a Google or Bing search URL such as https://www.google.com/search?q=your+query or https://www.bing.com/search?q=your+query.
+- Never rewrite WebSearch or WebFetch to ToolSearch.
 - The <args_json> tag must contain a single JSON object with all required arguments for that tool.
+- Every property listed under "Required parameters" or "required properties" is mandatory. Never call a tool while omitting a required property.
 - You MAY wrap the JSON content inside <![CDATA[...]]> to avoid XML escaping issues.
+- Never use <parameter=NAME>...</parameter>, <arg=NAME>...</arg>, or any per-parameter XML tags. Put every argument inside the single <args_json> JSON object.
 
 CORRECT Example (multiple tool calls):
 ...response content (optional)...
@@ -968,8 +1177,8 @@ CORRECT Example (multiple tool calls):
         <args_json><![CDATA[{{"-i": true, "-C": 2, "path": "."}}]]></args_json>
     </function_call>
     <function_call>
-        <tool>search</tool>
-        <args_json><![CDATA[{{"keywords": ["Python Document", "how to use python"]}}]]></args_json>
+        <tool>Read</tool>
+        <args_json><![CDATA[{{"file_path": "README.md"}}]]></args_json>
     </function_call>
 </function_calls>
 
@@ -1330,6 +1539,13 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
             calls_content_match = m
             logger.debug(f"🔧 Using trigger signal index {idx} at pos {pos}; content preview: {repr(sub[:100])}")
             break
+        open_match = re.search(r"<function_calls>([\s\S]*)", sub)
+        if open_match:
+            chosen_signal_index = idx
+            chosen_signal_pos = pos
+            calls_content_match = open_match
+            logger.debug(f"🔧 Using truncated function_calls at trigger index {idx} pos {pos}; content preview: {repr(sub[:100])}")
+            break
 
     if calls_content_match is None:
         logger.debug(f"🔧 No function_calls tag found after any trigger signal (triggers={len(signal_positions)})")
@@ -1365,6 +1581,15 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
         try:
             parsed = json.loads(s)
         except Exception as e:
+            try:
+                parsed, end = json.JSONDecoder().raw_decode(s)
+                if isinstance(parsed, dict):
+                    trailing = s[end:].strip()
+                    if not trailing or re.fullmatch(r"[\]\}\>\s,;`]+", trailing):
+                        logger.debug(f"🔧 Ignoring malformed trailing data after args_json object: {trailing!r}")
+                        return parsed
+            except Exception:
+                pass
             logger.debug(f"🔧 Invalid JSON in args_json: {type(e).__name__}: {e}")
             return None
         if not isinstance(parsed, dict):
@@ -1378,7 +1603,97 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
         if "<![CDATA[" not in raw:
             return raw
         parts = re.findall(r"<!\[CDATA\[(.*?)\]\]>", raw, flags=re.DOTALL)
-        return "".join(parts) if parts else raw
+        if parts:
+            return "".join(parts)
+
+        # Tolerate malformed CDATA where the model emitted <![CDATA[ but forgot ]]>.
+        start = raw.find("<![CDATA[")
+        if start != -1:
+            return raw[start + len("<![CDATA["):].strip()
+
+        return raw
+
+    def _parse_legacy_parameter_blocks(block: str) -> Dict[str, Any]:
+        """Best-effort compatibility for non-standard named argument tags."""
+        args: Dict[str, Any] = {}
+
+        # Some upstream models emit invalid XML shaped like:
+        # <parameter=description>...</parameter> or <arg=file_path>...</arg>
+        legacy_matches = re.findall(
+            r"<(?:parameter|arg|argument)\s*=\s*([A-Za-z_][\w.-]*)\s*>([\s\S]*?)</(?:parameter|arg|argument)>",
+            block,
+            flags=re.IGNORECASE,
+        )
+        for key, value in legacy_matches:
+            args[key] = _coerce_value(_extract_cdata_text(value).strip())
+
+        # Also tolerate valid XML variants if they appear in regex fallback.
+        attr_matches = re.findall(
+            r"<(?:parameter|arg|argument)\s+(?:name|key)\s*=\s*['\"]([^'\"]+)['\"]\s*>([\s\S]*?)</(?:parameter|arg|argument)>",
+            block,
+            flags=re.IGNORECASE,
+        )
+        for key, value in attr_matches:
+            if key:
+                args[key] = _coerce_value(_extract_cdata_text(value).strip())
+
+        return args
+
+    def _extract_tool_name_from_block(block: str) -> str:
+        tool_match = re.search(r"<tool>(.*?)</tool>", block, flags=re.DOTALL)
+        if tool_match:
+            return tool_match.group(1).strip()
+
+        # Some models emit invalid XML like <tool=Agent> instead of <tool>Agent</tool>.
+        legacy_tool_match = re.search(r"<tool\s*=\s*([A-Za-z_][\w.-]*)(?:\s*/?>|</tool>)", block, flags=re.IGNORECASE)
+        if legacy_tool_match:
+            return legacy_tool_match.group(1).strip()
+
+        attr_tool_match = re.search(r"<tool\s+name\s*=\s*['\"]([^'\"]+)['\"]\s*/?>", block, flags=re.IGNORECASE)
+        if attr_tool_match:
+            return attr_tool_match.group(1).strip()
+
+        return ""
+
+    def _extract_args_json_payload_from_block(block: str) -> Optional[str]:
+        args_json_match = re.search(r"<args_json>([\s\S]*?)</args_json>", block)
+        if args_json_match:
+            return args_json_match.group(1)
+
+        # Tolerate <args_json>{...} followed by the end of the function_call block.
+        start_match = re.search(r"<args_json>\s*", block)
+        if not start_match:
+            return None
+        tail = block[start_match.end():].strip()
+        if not tail:
+            return ""
+
+        if tail.startswith("<![CDATA["):
+            cdata_end = tail.find("]]>")
+            if cdata_end != -1:
+                return tail[:cdata_end + 3]
+            cdata_body = tail[len("<![CDATA["):].strip()
+            try:
+                parsed, end = json.JSONDecoder().raw_decode(cdata_body)
+                if isinstance(parsed, dict):
+                    return cdata_body[:end]
+            except Exception:
+                return cdata_body
+
+        # If the model used a wrong closing tag like </function_json>, keep only
+        # the first complete JSON object and ignore the malformed XML tail.
+        try:
+            parsed, end = json.JSONDecoder().raw_decode(tail)
+            if isinstance(parsed, dict):
+                return tail[:end]
+        except Exception:
+            pass
+
+        wrong_close_match = re.search(r"([\s\S]*?)</(?:function_json|args|argument_json|json)>", tail)
+        if wrong_close_match:
+            return wrong_close_match.group(1).strip()
+
+        return tail
 
     results: List[Dict[str, Any]] = []
 
@@ -1407,6 +1722,13 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
                 if args_el is not None:
                     for child in list(args_el):
                         args[child.tag] = _coerce_value(child.text or "")
+                else:
+                    for child in list(fc):
+                        if child.tag not in ("parameter", "arg", "argument"):
+                            continue
+                        key = child.attrib.get("name") or child.attrib.get("key")
+                        if key:
+                            args[key] = _coerce_value(child.text or "")
 
             result = {"name": name, "args": args}
             results.append(result)
@@ -1419,22 +1741,25 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
 
     # Fallback path: regex parse (more tolerant to malformed XML)
     call_blocks = re.findall(r"<function_call>([\s\S]*?)</function_call>", calls_content)
+    if not call_blocks and "<function_call>" in calls_content:
+        call_blocks = re.findall(
+            r"<function_call>([\s\S]*?)(?=<function_call>|</function_calls>|$)",
+            calls_content,
+        )
     logger.debug(f"🔧 Found {len(call_blocks)} function_call blocks")
 
     for i, block in enumerate(call_blocks):
         logger.debug(f"🔧 Processing function_call #{i+1}: {repr(block)}")
 
-        tool_match = re.search(r"<tool>(.*?)</tool>", block)
-        if not tool_match:
+        name = _extract_tool_name_from_block(block)
+        if not name:
             logger.debug(f"🔧 No tool tag found in block #{i+1}")
             continue
 
-        name = tool_match.group(1).strip()
         args: Dict[str, Any] = {}
 
-        args_json_match = re.search(r"<args_json>([\s\S]*?)</args_json>", block)
-        if args_json_match:
-            raw_payload = args_json_match.group(1)
+        raw_payload = _extract_args_json_payload_from_block(block)
+        if raw_payload is not None:
             payload = _extract_cdata_text(raw_payload)
             parsed_args = _parse_args_json_payload(payload)
             if parsed_args is None:
@@ -1449,6 +1774,8 @@ def parse_function_calls_xml(xml_string: str, trigger_signal: str) -> Optional[L
                 arg_matches = re.findall(r"<([^\s>/]+)>([\s\S]*?)</\1>", args_content_inner)
                 for k, v in arg_matches:
                     args[k] = _coerce_value(v)
+            else:
+                args = _parse_legacy_parameter_blocks(block)
 
         result = {"name": name, "args": args}
         results.append(result)
@@ -2183,6 +2510,9 @@ async def _attempt_streaming_fc_retry(
         parsed = parse_function_calls_xml(current_content, trigger_signal)
         if not parsed:
             return None, None
+        repairs = repair_common_tool_args(parsed, tools)
+        for repair in repairs:
+            logger.info(f"🔧 Repaired streaming function call arguments: {repair}")
         validation_error = validate_parsed_tools(parsed, tools or [])
         if validation_error:
             return None, validation_error
@@ -2387,7 +2717,11 @@ async def stream_proxy_with_fc_transform(
                                 if "</function_calls>" in detector.content_buffer:
                                     logger.debug("🔧 Detected </function_calls> in stream, finalizing early...")
                                     parsed_tools = detector.finalize()
+                                    validation_error = None
                                     if parsed_tools:
+                                        repairs = repair_common_tool_args(parsed_tools, tools)
+                                        for repair in repairs:
+                                            logger.info(f"🔧 Repaired streaming function call arguments: {repair}")
                                         validation_error = validate_parsed_tools(parsed_tools, tools or [])
                                         if validation_error:
                                             logger.info(f"🔧 Tool/schema validation failed in stream finalize: {validation_error}")
@@ -2417,11 +2751,15 @@ async def stream_proxy_with_fc_transform(
                                                     yield sse.encode('utf-8')
                                                 return
                                             else:
-                                                logger.warning(f"⚠️ Early finalize FC retry also failed, ending stream")
+                                                logger.warning(
+                                                    "⚠️ Early finalize FC retry also failed, ending stream. reason=%s",
+                                                    validation_error or _diagnose_fc_parse_error(detector.content_buffer, trigger_signal),
+                                                )
                                         else:
                                             logger.warning(
-                                                "⚠️ Early finalize detected </function_calls> but failed to parse tool calls; "
-                                                "silently ending stream. buffer_len=%s preview=%r",
+                                                "⚠️ Early finalize detected </function_calls> but failed to parse/validate tool calls; "
+                                                "reason=%s; silently ending stream. buffer_len=%s preview=%r",
+                                                validation_error or _diagnose_fc_parse_error(detector.content_buffer, trigger_signal),
                                                 len(detector.content_buffer),
                                                 detector.content_buffer[:200],
                                             )
@@ -2513,6 +2851,9 @@ async def stream_proxy_with_fc_transform(
         logger.debug(f"🔧 Stream ended, starting to parse tool call XML...")
         parsed_tools = detector.finalize()
         if parsed_tools:
+            repairs = repair_common_tool_args(parsed_tools, tools)
+            for repair in repairs:
+                logger.info(f"🔧 Repaired streaming function call arguments: {repair}")
             validation_error = validate_parsed_tools(parsed_tools, tools or [])
             if validation_error:
                 logger.info(f"🔧 Tool/schema validation failed at stream end: {validation_error}")
